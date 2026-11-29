@@ -178,13 +178,14 @@ JOB_ABBREVIATIONS = {
 HEAL_SHIELD_SKILL_NEAR_WINDOW = 300  # Near 掃描單向視窗大小 (bytes)
 ALT_SKILL_MAX_GAP = 8                # 0x1ADE8 允許緊接 0x4EED 結束後的最大 gap
 ALT_SKILL_BACKSCAN = 64              # 往前找 0x4EED 的搜尋深度
+# 2026-11-27 部分改號:只有傷害 0x52CC→0x52CE、鎖定 0x29AF3→0x29AF0,其餘不變 (同見筆記)。
 # 2026-11-09 再度全面改號,實錄 126 秒、21329 則訊息鏈式解析覆蓋率 100%,佈局未變;
 # 對照表見 Note/MM_Scribe_PacketNotes_Damage.md 頂端。下方註解裡的舊值保留作歷史紀錄。
 # 傷害事件 opcode — 2026-09-09 改版後伺服器重發 packet_type_config,整份目錄改號。
 # 標頭結構與欄位佈局完全沒變,只有 packetType 數值變了 (筆記 §2 第 3 點預測的情形)。
 # 驗證:1.37MB / 33223 則訊息以 9-byte 標頭鏈式解析覆蓋率 100%;0x5235 的
 #      attacker/target/dmg/flags offset 全部命中,技能 ID 解出「普攻」「魔力連結飛彈」。
-DMG_EVENT_TYPE = 0x52CC           # CHANNEL_ShowDamageFloater_NTF (舊 0x5235)
+DMG_EVENT_TYPE = 0x52CE           # CHANNEL_ShowDamageFloater_NTF (舊 0x52CC)
 DMG_EVENT_MAGIC = struct.pack("<I", DMG_EVENT_TYPE)
 SKILL_TLV_TYPE = 0x502E           # 技能 TLV,經典型 size 35 (舊 0x4FEC)
 SKILL_TLV_MAGIC = struct.pack("<I", SKILL_TLV_TYPE)
@@ -411,7 +412,7 @@ GAUGE_LOG_MAX = 2000           # 診斷行上限,達標就停 (免得把其他 L
 # 尚未確認:上限是不是每隻怪都 25×格數(目前只量過這一隻,200 / 8 格)。
 STATUS_BREAK_TYPE = 0x298DC       # 舊 0x1D595
 STATUS_HEALTH_TYPE = 0x298DD      # 舊 0x1D596
-STATUS_TARGET_TYPE = 0x29AF3      # 舊 0x1D797
+STATUS_TARGET_TYPE = 0x29AF0      # 舊 0x29AF3
 # {packetType: (magic, content 長度, 顯示名)} — 長度必須完全相符才採信 (同 BUFF_OPS)
 STATUS_OPS = {
     STATUS_BREAK_TYPE: (struct.pack("<I", STATUS_BREAK_TYPE), 13, "破防槽"),
