@@ -5,6 +5,30 @@
 
 ---
 
+## ⚠️ 非官方版本聲明
+
+目前有一款名為「**瑪奇Mobile觀測器**」（檔名 `MabinogiMobile.Observer.*.exe`）的程式，
+在 `mmscribe.longwustore.com` 散布。它的檔案資訊標示的開發者為「LeeMoon」，
+程式內也包含 MM Scribe 的程式碼，但這些程式碼的使用並未經過本人授權。
+**此程式不是本人製作或發佈的，不屬於 MM Scribe 的官方版本。**
+
+該程式會將外部元件注入遊戲程式，並提供自動釣魚、自動採集、自動打工等自動操作功能，
+且需要以序號登入外部伺服器，並上傳角色資料才能使用。
+這類行為與 MM Scribe 完全不同，使用後遭到停權的風險極高，請勿下載或執行。
+
+辨認官方版 MM Scribe 的方式：
+
+- **唯一下載來源**：[GitHub Releases](https://github.com/LeeMoonTW/MM-Scribe/releases)，不在任何其他網站發佈
+- **不需要序號或登入**，不連線到任何授權伺服器
+- **不會修改或注入遊戲程式**，只在本機被動讀取網路封包、統計傷害
+- **沒有任何自動操作功能**
+- Windows 版解壓後是一個 `MM Scribe` 資料夾，主程式為 `MM Scribe.exe`，不是單一安裝檔
+
+若在其他地方看到使用 MM Scribe 名義或標示「LeeMoon」的程式，請以本頁為準，
+也歡迎到 [Discord](https://discord.gg/NaddqvBVvb) 回報。
+
+---
+
 ## 免責聲明
 
 【 MM Scribe 使用免責聲明 】
