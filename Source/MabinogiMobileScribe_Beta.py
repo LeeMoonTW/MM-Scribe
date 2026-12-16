@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 import tkinter as tk  # 只用 StringVar / BooleanVar
 import tkinter.font as tkfont  # 日誌技能欄的像素寬度量測
 import webbrowser
@@ -476,13 +477,501 @@ GAUGE_MAX_HUNT = False         # 已經找到 (見下),平時關掉;要找別的
 MOB_BREAK_MAX_OFF = 203
 MOB_BREAK_MAX_TOP = GAUGE_MAX_UNIT * GAUGE_MAX_GRIDS
 # 已經解得出來的 opcode 不用再印 —— 傷害 / 技能 TLV / decoy / buff 本來就帶目標 ID
+DECOY_EVENT_TYPE = 0x4F64         # decoy (舊 0x4F40;2026-11-09 起長度 52)
 GAUGE_PROBE_SKIP = frozenset((
-    DMG_EVENT_TYPE, SKILL_TLV_TYPE, 0x4F64,  # decoy (舊 0x4F40;2026-11-09 起長度 52)
+    DMG_EVENT_TYPE, SKILL_TLV_TYPE, DECOY_EVENT_TYPE,
     BUFF_ADD_TYPE, BUFF_UPD_TYPE, BUFF_REM_TYPE,
     MOB_APPEAR_TYPE, IDENT_APPEAR_TYPE, IDENT_SELF_TYPE,
     # 下面這三個已經解出欄位,改由 _status_walk 印,不再 dump hex
     STATUS_BREAK_TYPE, STATUS_HEALTH_TYPE, STATUS_TARGET_TYPE,
 ))
+
+# ---- opcode 執行期覆寫 (封包自檢,見 OpcodeSelfCheck) ----
+# 上面各 *_TYPE 是內建值;自檢找到新編號後經 apply_opcodes() 改寫模組全域,
+# 再重建由它們衍生的 magic / *_OPS / GAUGE_PROBE_SKIP。所有掃描函式都是呼叫時才
+# 讀全域,所以改完下一個封包就生效,不必重啟。
+# 覆寫值存在 settings.ini [Opcode],附上當時「內建值」的指紋 (OPCODE_BUILTIN_ID)。
+# 只換版號、內建值沒動的新版照樣沿用自檢結果;哪天內建值改了 (開發者已對上新版遊戲),
+# 指紋對不上,舊的自檢結果就不再套用,見 load_settings。
+OPCODE_KEYS = (
+    "DMG_EVENT_TYPE", "SKILL_TLV_TYPE", "IDENT_SELF_TYPE", "IDENT_APPEAR_TYPE",
+    "MOB_APPEAR_TYPE", "BUFF_ADD_TYPE", "BUFF_UPD_TYPE", "BUFF_REM_TYPE",
+    "STATUS_BREAK_TYPE", "STATUS_HEALTH_TYPE", "STATUS_TARGET_TYPE", "DECOY_EVENT_TYPE",
+)
+
+
+def current_opcodes():
+    return {k: globals()[k] for k in OPCODE_KEYS}
+
+
+def _rebuild_opcode_tables():
+    global DMG_EVENT_MAGIC, SKILL_TLV_MAGIC, IDENT_SELF_MAGIC, IDENT_APPEAR_MAGIC
+    global MOB_APPEAR_MAGIC, BUFF_OPS, STATUS_OPS, GAUGE_PROBE_SKIP
+    pk = lambda v: struct.pack("<I", v)
+    DMG_EVENT_MAGIC = pk(DMG_EVENT_TYPE)
+    SKILL_TLV_MAGIC = pk(SKILL_TLV_TYPE)
+    IDENT_SELF_MAGIC = pk(IDENT_SELF_TYPE)
+    IDENT_APPEAR_MAGIC = pk(IDENT_APPEAR_TYPE)
+    MOB_APPEAR_MAGIC = pk(MOB_APPEAR_TYPE)
+    # 整個換新物件而不是原地改:收包執行緒可能正在迭代舊的那份
+    BUFF_OPS = {
+        BUFF_ADD_TYPE: (pk(BUFF_ADD_TYPE), 36, "ADD"),
+        BUFF_UPD_TYPE: (pk(BUFF_UPD_TYPE), 36, "UPD"),
+        BUFF_REM_TYPE: (pk(BUFF_REM_TYPE), 16, "REM"),
+    }
+    STATUS_OPS = {
+        STATUS_BREAK_TYPE: (pk(STATUS_BREAK_TYPE), 13, "破防槽"),
+        STATUS_HEALTH_TYPE: (pk(STATUS_HEALTH_TYPE), 21, "HP"),
+        STATUS_TARGET_TYPE: (pk(STATUS_TARGET_TYPE), 16, "鎖定"),
+    }
+    GAUGE_PROBE_SKIP = frozenset((
+        DMG_EVENT_TYPE, SKILL_TLV_TYPE, DECOY_EVENT_TYPE,
+        BUFF_ADD_TYPE, BUFF_UPD_TYPE, BUFF_REM_TYPE,
+        MOB_APPEAR_TYPE, IDENT_APPEAR_TYPE, IDENT_SELF_TYPE,
+        STATUS_BREAK_TYPE, STATUS_HEALTH_TYPE, STATUS_TARGET_TYPE,
+    ))
+
+
+def apply_opcodes(mapping):
+    """把 {常數名: opcode} 寫進模組全域並重建衍生表;不認得的鍵略過。"""
+    for k, v in mapping.items():
+        if k in OPCODE_KEYS:
+            globals()[k] = int(v)
+    _rebuild_opcode_tables()
+
+
+OPCODE_DEFAULTS = current_opcodes()
+OPCODE_BUILTIN_ID = "%08X" % zlib.crc32(
+    ",".join(f"{k}={OPCODE_DEFAULTS[k]:X}" for k in OPCODE_KEYS).encode())
+
+
+# ---- 封包自檢引擎 (設定 → 診斷 → 封包自檢) ----
+# 遊戲改版只會重新編號 opcode,欄位佈局至今沒變 (2026-09/11 三次改版皆同,見筆記),
+# 所以「認內容不認編號」就能找回新值。規則移植自 Capture/tools/identify.py,
+# 那支工具已用 4 份實錄驗證過。
+#
+# 與主解析路徑不同,這裡**做 TCP 重組**:依連線接續 seq,沿 9-byte 標頭逐則切開
+# (改版後舊 magic 全失效,沒有東西可以 find)。中途加入的連線用「連續 3 個合理
+# 標頭」找同步點;遇到缺段就丟掉緩衝重新同步 —— 只是統計樣本,少幾則無所謂。
+#
+# 全部在收包執行緒裡跑 (feed / evaluate),結果經 _post_ui 交給介面。
+# 每個項目一旦確認就鎖定,不再重判 —— 門檻已經設得夠嚴,反覆改判反而讓勾勾忽隱忽現。
+SELFCHECK_EVAL_SEC = 1.0          # 多久重判一次
+SELFCHECK_FIXED_CAP = 3000        # 每個 (opcode, 長度) 最多留幾則未壓縮內文
+SELFCHECK_COMP_CAP = 300          # 每個 opcode 保留最新幾則解壓結果 (舊的擠掉)
+SELFCHECK_FIRST_HIT_MAX = 20000   # 記幾個「目標第一次受傷」的訊息序號
+SELFCHECK_COMP_MAX = 1 << 16      # 壓縮訊息大於此只計數不解壓 (角色資料 A 另外處理)
+SELFCHECK_BIG_MIN = 50000         # 角色資料 A 壓縮後 11~17 萬 bytes,其他大訊息靠解壓後檢查擋
+SELFCHECK_DEC_KEEP = 4096         # 解壓後保留多少 bytes (同 IDENT_APPEAR_HEAD_BYTES)
+SELFCHECK_UNSYNCED_KEEP = 1 << 19 # 尚未同步時緩衝上限
+SELFCHECK_BYTE_BUDGET = 48 << 20  # 樣本總量上限,超過就只計數不保存
+SELFCHECK_OOO_MAX = 64            # 亂序暫存段數上限,超過就放棄缺的那段
+SELFCHECK_FIXED_LENS = (13, 16, 21, 35, 36, 52, 53, 54)
+SELFCHECK_HDR_RE = None           # 延遲編譯 (見 OpcodeSelfCheck._find_sync)
+
+
+def _sc_plausible(op, ln, enc):
+    """看起來像不像一個真的 9-byte 標頭。opcode 實測都落在 0x4E00~0x2A000。"""
+    return 0x100 <= op < 0x80000 and 0 <= ln <= IDENT_MAX_SIZE and enc in (0, 1)
+
+
+def _sc_decompress(body, want):
+    """解壓 body,湊到 want bytes 就停;解不開回 None。"""
+    if _BROTLI is None:
+        return None
+    try:
+        dec = _BROTLI.Decompressor()
+        fn = getattr(dec, "decompress", None) or getattr(dec, "process", None)
+        out = bytearray()
+        for i in range(0, len(body), 8192):
+            out += fn(bytes(body[i:i + 8192]))
+            if len(out) >= want:
+                break
+        return bytes(out[:want])
+    except Exception:
+        return None
+
+
+def tcp_payload_exact(ip_layer, tcp_layer, raw):
+    """去掉乙太網路最小框長的補位:小封包會被補到 60 bytes,scapy 把補位也算進
+    TCP payload。主解析靠 magic 搜尋不受影響,但自檢要照 seq 接續,多出來的
+    bytes 會讓重疊段接錯位 (MMCG 前導就是 4+2 補位)。"""
+    try:
+        n = ip_layer.len - ip_layer.ihl * 4 - tcp_layer.dataofs * 4
+    except Exception:
+        return raw
+    return raw[:n] if 0 <= n < len(raw) else raw
+
+
+class OpcodeSelfCheck:
+    """收集即時封包樣本,依內容特徵認出各類訊息的 opcode。
+
+    items 的 key 與介面上的勾選項目一一對應;decoy 只在內部套用,不顯示。
+    """
+
+    def __init__(self, skill_ids, effect_ids):
+        self.skill_ids = skill_ids
+        self.effect_ids = effect_ids
+        self.streams = {}
+        self.fixed = collections.defaultdict(list)    # (op, len) -> [content]
+        self.fixed_n = collections.Counter()
+        # op -> deque[(key, raw, 解壓前段, 訊息序號)]。保留**最新**的而不是最早的:
+        # 換地圖時周圍 NPC/怪物/玩家的登場訊息一次湧進來,留最早的會把之後才遇到、
+        # 真正被打的那隻怪擠掉 (野外實測過不了就是這樣)
+        self.comp = collections.defaultdict(
+            lambda: collections.deque(maxlen=SELFCHECK_COMP_CAP))
+        self.first_hit = {}                           # (op, 目標 8B) -> 第一次受傷的訊息序號
+        self.comp_n = collections.Counter()
+        self.big = {}                                 # op -> (key, raw, characterId bytes)
+        self.msg_count = 0
+        self.bytes_kept = 0
+        self.found = {}                               # item key -> {常數名: opcode}
+        self.self_ent = None
+        self.char_id = None
+        self.attackers = set()
+        self.targets = set()
+        self._last_eval = 0.0
+
+    # ── 收集 ──
+    def feed(self, key, seq, payload):
+        st = self.streams.get(key)
+        if st is None:
+            self.streams[key] = st = {"next": seq, "buf": bytearray(), "sync": False,
+                                      "ooo": {}}
+        self._accept(st, seq, payload)
+        # 先到的後段:等前面補上再一起接 (角色資料 A 十幾萬 bytes,亂序很常見)
+        ooo = st["ooo"]
+        while ooo:
+            nxt = st["next"]
+            hit = None
+            for s0, pl in ooo.items():
+                d = (nxt - s0) & 0xFFFFFFFF
+                if d < 0x80000000:          # s0 <= next:已經接得上 (或整段重複)
+                    hit = s0
+                    break
+            if hit is None:
+                break
+            self._accept(st, hit, ooo.pop(hit))
+        if len(ooo) > SELFCHECK_OOO_MAX:
+            # 缺的那段一直沒來 (錄包端漏抓):放棄這段,從最早的後段重新同步
+            first = min(ooo, key=lambda s0: (s0 - st["next"]) & 0xFFFFFFFF)
+            st["buf"] = bytearray()
+            st["sync"] = False
+            st["next"] = first
+            pending = sorted(ooo.items(), key=lambda kv: (kv[0] - first) & 0xFFFFFFFF)
+            ooo.clear()
+            for s0, pl in pending:
+                if (s0 - st["next"]) & 0xFFFFFFFF == 0:
+                    self._accept(st, s0, pl)
+                else:
+                    ooo[s0] = pl
+        self._drain(key, st)
+
+    @staticmethod
+    def _accept(st, seq, payload):
+        n = len(payload)
+        d = (seq - st["next"]) & 0xFFFFFFFF
+        if d == 0:
+            st["buf"] += payload
+            st["next"] = (seq + n) & 0xFFFFFFFF
+        elif d >= 0x80000000:
+            # 比預期早:重傳或部分重疊,只接沒收過的尾巴
+            back = (st["next"] - seq) & 0xFFFFFFFF
+            if back < n:
+                st["buf"] += payload[back:]
+                st["next"] = (seq + n) & 0xFFFFFFFF
+        elif not st["buf"] and not st["sync"] and not st["ooo"]:
+            # 連線第一包 (中途加入):直接從這裡開始
+            st["buf"] += payload
+            st["next"] = (seq + n) & 0xFFFFFFFF
+        else:
+            st["ooo"][seq] = bytes(payload)
+
+    def _find_sync(self, buf):
+        global SELFCHECK_HDR_RE
+        if SELFCHECK_HDR_RE is None:
+            import re
+            # 標頭第 4、8 byte 一定是 0 (opcode < 2^24、長度 < 2^24),第 9 byte 是 0/1
+            SELFCHECK_HDR_RE = re.compile(rb"(?=...\x00...\x00[\x00\x01])", re.S)
+        n = len(buf)
+        for m in SELFCHECK_HDR_RE.finditer(buf):
+            p = m.start()
+            q, ok = p, 0
+            while ok < 3 and q + 9 <= n:
+                op, ln = struct.unpack_from("<Ii", buf, q)
+                if not _sc_plausible(op, ln, buf[q + 8]):
+                    break
+                ok += 1
+                q += 9 + ln
+            if ok >= 3:
+                return p
+        return -1
+
+    def _drain(self, key, st):
+        buf = st["buf"]
+        pos = 0
+        while True:
+            if not st["sync"]:
+                # 新連線開頭是 304 bytes 的 MMCG 前導,緊接著就是角色資料 A (十幾萬 bytes) ——
+                # 靠「連續 3 個標頭」要等 A 整則收完才同步得上,這裡直接跳過前導
+                if buf[:4] == b"MMCG":
+                    if len(buf) < 304:
+                        return
+                    p = 304
+                else:
+                    p = self._find_sync(buf)
+                if p < 0:
+                    if len(buf) > SELFCHECK_UNSYNCED_KEEP:
+                        del buf[:len(buf) - SELFCHECK_UNSYNCED_KEEP]
+                    return
+                st["sync"] = True
+                pos = p
+            n = len(buf)
+            while pos + 9 <= n:
+                op, ln = struct.unpack_from("<Ii", buf, pos)
+                enc = buf[pos + 8]
+                if not _sc_plausible(op, ln, enc):
+                    st["sync"] = False
+                    break
+                end = pos + 9 + ln
+                if end > n:
+                    break
+                self._emit(key, op, ln, enc, buf, pos)
+                pos = end
+            if pos:
+                del buf[:pos]
+                pos = 0
+            if st["sync"]:
+                return
+            # 失去同步:跳過 1 byte 再找,避免卡在同一個假標頭
+            if buf:
+                del buf[:1]
+
+    def _emit(self, key, op, ln, enc, buf, pos):
+        self.msg_count += 1
+        body = memoryview(buf)[pos + 9:pos + 9 + ln]
+        try:
+            if enc == 0:
+                if ln == 53 and op < 0x10000 and len(self.first_hit) < SELFCHECK_FIRST_HIT_MAX:
+                    self.first_hit.setdefault((op, bytes(body[8:16])), self.msg_count)
+                if ln in SELFCHECK_FIXED_LENS:
+                    k = (op, ln)
+                    self.fixed_n[k] += 1
+                    lst = self.fixed[k]
+                    if len(lst) < SELFCHECK_FIXED_CAP and self.bytes_kept < SELFCHECK_BYTE_BUDGET:
+                        lst.append(bytes(body))
+                        self.bytes_kept += ln
+                return
+            # 以下為壓縮訊息。角色資料/玩家登場/怪物登場都屬 0x4E00 一帶的 CHANNEL 段,
+            # 0x10000 以上 (REPLICATION 段) 的壓縮訊息裡也會夾 characterId,一律不收
+            if op >= 0x10000:
+                return
+            if ln >= SELFCHECK_BIG_MIN:
+                head = _sc_decompress(body, 8)
+                if head and len(head) >= 8:
+                    idx, acct, res = struct.unpack("<HIH", head)
+                    if res == 0 and acct:
+                        cid = struct.pack("<Q", (acct << 16) | idx)
+                        self.big[op] = (key, bytes(buf[pos:pos + 9 + ln]), cid)
+                return
+            if ln < 32 or ln > SELFCHECK_COMP_MAX:
+                return
+            self.comp_n[op] += 1
+            if self.bytes_kept >= SELFCHECK_BYTE_BUDGET:
+                return
+            d = _sc_decompress(body, SELFCHECK_DEC_KEEP)
+            if d is None or len(d) < 8:
+                return
+            raw = bytes(buf[pos:pos + 9 + ln])
+            lst = self.comp[op]
+            if len(lst) == lst.maxlen:
+                old = lst[0]
+                self.bytes_kept -= len(old[1]) + len(old[2])
+            lst.append((key, raw, d, self.msg_count))
+            self.bytes_kept += len(raw) + len(d)
+        finally:
+            body.release()
+
+    # ── 判定 ──
+    def due(self, now):
+        if now - self._last_eval < SELFCHECK_EVAL_SEC:
+            return False
+        self._last_eval = now
+        return True
+
+    @staticmethod
+    def _u64(b, o):
+        return struct.unpack_from("<Q", b, o)[0]
+
+    def _rows(self, ln, cond=None):
+        """{op: [content]},只取指定長度的未壓縮訊息。"""
+        out = {}
+        for (op, L), rows in self.fixed.items():
+            if L == ln and rows and (cond is None or cond(op)):
+                out[op] = rows
+        return out
+
+    def evaluate(self):
+        """回傳本輪新確認的 [(item key, {常數名: opcode})]。"""
+        new = []
+
+        def lock(item, mapping):
+            if item not in self.found:
+                self.found[item] = mapping
+                new.append((item, mapping))
+
+        u64 = self._u64
+        ent = lambda v: 0 < v < 1 << 32
+
+        # 1. 角色資料 A + 玩家登場 B:B 解壓後開頭是實體 ID,內文帶 A 的 characterId
+        if "appear" not in self.found and self.big:
+            best = None
+            for a_op, (_, _, cid) in self.big.items():
+                for op, rows in self.comp.items():
+                    if op == a_op:
+                        continue
+                    heads = [d[:8] for _, _, d, _ in rows if cid in d and ent(u64(d, 0))]
+                    if not heads:
+                        continue
+                    # 傷害已知時,開頭得是攻擊者才算 (隊伍等訊息也會帶 characterId)
+                    if self.attackers and not any(h in self.attackers for h in heads):
+                        continue
+                    score = len(heads)
+                    if best is None or score > best[0]:
+                        best = (score, a_op, op, cid, heads[-1])
+            if best is not None:
+                _, a_op, b_op, cid, head = best
+                self.char_id, self.self_ent = cid, head
+                lock("self", {"IDENT_SELF_TYPE": a_op})
+                lock("appear", {"IDENT_APPEAR_TYPE": b_op})
+
+        # 2. 傷害:len 53、攻擊者 ≠ 目標且兩者都是實體 ID、傷害值不全為 0
+        if "dmg" not in self.found:
+            cands = []
+            for op, rows in self._rows(53, lambda o: o < 0x10000).items():
+                legal = [r for r in rows if r[:8] != r[8:16] and ent(u64(r, 0)) and ent(u64(r, 8))]
+                hits = sum(1 for r in legal if struct.unpack_from("<I", r, 16)[0])
+                if len(rows) >= 8 and len(legal) >= 0.95 * len(rows) and hits:
+                    cands.append((len(legal), op))
+            cands.sort(reverse=True)
+            # 第二名不能太接近,否則寧可再多等一點樣本
+            if cands and (len(cands) == 1 or cands[1][0] * 2 < cands[0][0]):
+                op = cands[0][1]
+                lock("dmg", {"DMG_EVENT_TYPE": op})
+        dmg = self.found.get("dmg")
+        if dmg:
+            rows = self.fixed.get((dmg["DMG_EVENT_TYPE"], 53), ())
+            self.attackers = {r[:8] for r in rows}
+            self.targets = {r[8:16] for r in rows}
+        targets = self.targets
+        ents = self.attackers | targets | ({self.self_ent} if self.self_ent else set())
+
+        # 3. 誘餌:與傷害同長度家族,攻擊者 == 目標 (只在內部套用)
+        if dmg and "decoy" not in self.found:
+            d_op = dmg["DMG_EVENT_TYPE"]
+            for L in (52, 53, 54):
+                for op, rows in self._rows(L, lambda o: o < 0x10000 and o != d_op).items():
+                    same = sum(1 for r in rows if r[:8] == r[8:16] and u64(r, 0))
+                    if len(rows) >= 5 and same >= 0.9 * len(rows):
+                        lock("decoy", {"DECOY_EVENT_TYPE": op})
+
+        # 4. 技能:len 35,skill_id@16 查得到 skills.ini
+        if "skill" not in self.found and self.skill_ids:
+            cands = []
+            for op, rows in self._rows(35, lambda o: o < 0x10000).items():
+                ids = [struct.unpack_from("<I", r, 16)[0] for r in rows]
+                known = sum(1 for i in ids if i in self.skill_ids)
+                ok = known + sum(1 for i in ids if i == 0)
+                if known >= 5 and ok >= 0.8 * len(rows):
+                    cands.append((known, op))
+            if cands:
+                lock("skill", {"SKILL_TLV_TYPE": max(cands)[1]})
+
+        if not targets:
+            return new
+
+        # 5. 怪物登場:解壓後開頭 = 傷害目標,而且要比該目標第一次受傷**早**到。
+        #    打完之後也有開頭是該目標的壓縮訊息 (死亡/消失,舊版 0x5131/0x5133),
+        #    離開木樁區時就會送;不看先後的話會把它誤認成登場
+        if "mob" not in self.found:
+            skip = {v for m in self.found.values() for v in m.values()}
+            d_op = dmg["DMG_EVENT_TYPE"]
+            first = self.first_hit
+            cands = []
+            for op, rows in self.comp.items():
+                if op in skip:
+                    continue
+                hit = sum(1 for _, _, d, idx in rows
+                          if d[:8] in targets and idx < first.get((d_op, d[:8]), -1))
+                if hit:
+                    cands.append((hit, op))
+            if cands:
+                lock("mob", {"MOB_APPEAR_TYPE": max(cands)[1]})
+
+        # 6. Buff:len 36 的 buffId 查得到 effects.ini,ADD/REM/UPD 三個連號
+        if "buff" not in self.found and self.effect_ids:
+            c36 = {}
+            for op, rows in self._rows(36).items():
+                known = sum(1 for r in rows if struct.unpack_from("<I", r, 16)[0] in self.effect_ids)
+                if known and known >= 0.9 * len(rows):
+                    c36[op] = len(rows)
+            r16 = self._rows(16)
+            cands = [(n + c36.get(op + 2, 0), op) for op, n in c36.items() if op + 1 in r16]
+            if cands:
+                op = max(cands)[1]
+                lock("buff", {"BUFF_ADD_TYPE": op, "BUFF_REM_TYPE": op + 1,
+                              "BUFF_UPD_TYPE": op + 2})
+
+        # 7. 破防槽:len 13,開頭 = 傷害目標
+        if "break" not in self.found:
+            cands = []
+            for op, rows in self._rows(13).items():
+                hit = sum(1 for r in rows if r[:8] in targets)
+                if hit >= 3 and hit >= 0.8 * len(rows):
+                    cands.append((hit, op))
+            if cands:
+                lock("break", {"STATUS_BREAK_TYPE": max(cands)[1]})
+
+        # 8. 血量:len 21,@8 的 blob 長度固定 8,開頭是已知實體
+        if "hp" not in self.found:
+            cands = []
+            for op, rows in self._rows(21).items():
+                blob = sum(1 for r in rows if struct.unpack_from("<I", r, 8)[0] == 8)
+                hit = sum(1 for r in rows if r[:8] in ents)
+                if hit >= 3 and blob >= 0.95 * len(rows):
+                    cands.append((hit, op))
+            if cands:
+                lock("hp", {"STATUS_HEALTH_TYPE": max(cands)[1]})
+
+        # 9. 鎖定目標:len 16,[實體][實體 或 全 FF];Buff 移除同長度,要排除
+        if "target" not in self.found:
+            rem = self.found.get("buff", {}).get("BUFF_REM_TYPE")
+            cands = []
+            for op, rows in self._rows(16, lambda o: o != rem).items():
+                a_ok = sum(1 for r in rows if r[:8] in ents)
+                b_ok = sum(1 for r in rows if r[8:16] in ents or r[8:16] == b"\xff" * 8)
+                if a_ok and b_ok >= 2 and b_ok >= 0.5 * len(rows):
+                    cands.append((a_ok + b_ok, op))
+            if cands:
+                lock("target", {"STATUS_TARGET_TYPE": max(cands)[1]})
+        return new
+
+    def replay_ident(self):
+        """角色資料 + 自己的玩家登場原始訊息,依序回放給身分偵測 (A 一定要在 B 前)。"""
+        a_op = self.found.get("self", {}).get("IDENT_SELF_TYPE")
+        b_op = self.found.get("appear", {}).get("IDENT_APPEAR_TYPE")
+        out = []
+        if a_op in self.big:
+            key, raw, _ = self.big[a_op]
+            out.append((key, raw))
+        for key, raw, d, _ in self.comp.get(b_op, ()):
+            if self.char_id and self.char_id in d:
+                out.append((key, raw))
+        return out
+
+    def replay_mobs(self):
+        op = self.found.get("mob", {}).get("MOB_APPEAR_TYPE")
+        return [(key, raw) for key, raw, _, _ in self.comp.get(op, ())]
 # 無限持續的判定:**不能比對特定值**。實測拿到 0xD1B03913 與 0xD1B03914 兩個,
 # 解成 float32 是 -94608973824.0 / -94608982016.0 —— 都是「約 -3000 年」,
 # 差一個 ULP = 8192 秒 ≈ 2.3 小時。這欄放的是絕對時間值,底層時鐘一直在走,
@@ -779,6 +1268,8 @@ def load_settings():
         # 代理模式偵測要比對的遊戲執行檔名 (見 detect_local_game_proxy)。
         # 官方哪天改檔名時,使用者自己改 ini 就能救,不必等新版 exe。
         "game_processes": DEFAULT_GAME_PROCESSES,
+        # 封包自檢找到的新 opcode {常數名: 值};只存和內建值不同的 (見 apply_opcodes)
+        "opcodes": {},
     }
     path = get_external_path(SETTINGS_CFG_NAME)
     if not os.path.exists(path):
@@ -844,6 +1335,23 @@ def load_settings():
         result["game_processes"] = names or DEFAULT_GAME_PROCESSES
     except (ValueError, configparser.Error):
         pass
+    # 只採用「內建值沒變」時寫下的自檢結果:內建值更新過,舊結果反而會蓋錯。
+    # 沒有 builtin 欄位的是 V0.72 開發期間的第一版格式 (只記 app_version),
+    # 當時的內建值與 V0.72 相同,一律採用;下次存檔就會換成新格式
+    builtin = parser.get("Opcode", "builtin", fallback="") if parser.has_section("Opcode") else ""
+    if parser.has_section("Opcode") and (not builtin or builtin == OPCODE_BUILTIN_ID):
+        ops = {}
+        for k in OPCODE_KEYS:
+            raw = parser.get("Opcode", k, fallback="").strip()
+            if not raw:
+                continue
+            try:
+                v = int(raw, 0)
+            except ValueError:
+                continue
+            if 0 < v < 1 << 32:
+                ops[k] = v
+        result["opcodes"] = ops
     return result
 
 
@@ -879,6 +1387,10 @@ def save_settings(settings):
         "game_processes": ",".join(
             settings.get("game_processes") or DEFAULT_GAME_PROCESSES),
     }
+    ops = settings.get("opcodes") or {}
+    if ops:
+        parser["Opcode"] = {"builtin": OPCODE_BUILTIN_ID,
+                            **{k: f"0x{v:X}" for k, v in ops.items()}}
     try:
         with open(path, "w", encoding="utf-8") as f:
             parser.write(f)
@@ -1250,6 +1762,9 @@ class LiveDamageMonitor:
         # 提前設好 CTk 建立的元件會直接以正確尺寸誕生,不必事後重排)
         self.settings = load_settings()
         self.font_scale = self.settings["font_scale"]
+        # 封包自檢存下的新 opcode:在攔截執行緒啟動前套用 (見 apply_opcodes)
+        if self.settings["opcodes"]:
+            apply_opcodes(self.settings["opcodes"])
         ctk.set_widget_scaling(self.font_scale)
         ctk.set_window_scaling(self.font_scale)
 
@@ -1319,6 +1834,10 @@ class LiveDamageMonitor:
         self._gauge_reset()
         # 攔截執行緒世代編號:換網卡時 +1,舊執行緒下一個封包就自行退出
         self._sniff_gen = 0
+        # 封包自檢 (見 OpcodeSelfCheck / show_selfcheck):None = 沒在檢測。
+        # 收包執行緒讀,UI 執行緒寫;換成 None 是單一指派,不需要鎖
+        self._selfcheck = None
+        self._sc_overlay = None
 
         # === 傷害統計:依攻擊對象分桶 ===
         # target_stats: {TARGET_ALL 或 target_id(int) → stat bucket}
@@ -1370,9 +1889,15 @@ class LiveDamageMonitor:
         # 由 _apply_chosen_iface 換成「tcp 代理端口」(見 _scan_ifaces_for_traffic)
         self.sniff_filter = DEFAULT_BPF_FILTER
 
-        # 計時器:end_time 為 None 表示無倒數;after_id 用於取消已排程的 tick
+        # 計時器:duration 非 None 表示計時啟用中 (等待首筆傷害或倒數中);
+        # end_time 為 None 表示尚未開始倒數;after_id 用於取消已排程的 tick。
+        # _timer_waiting 由收包執行緒讀寫:True 時第一筆傷害會觸發 _timer_begin;
+        # _timer_armed_at 擋掉「取消後又重按」時舊一輪殘留在 UI 佇列的啟動回呼。
+        self.timer_duration = None
         self.timer_end_time = None
         self.timer_after_id = None
+        self._timer_waiting = False
+        self._timer_armed_at = None
 
         # 純檢視模式:讀取存檔後為 True,鎖住「開始/計時」直到按下「清除」
         # (見 _set_view_only)
@@ -2420,6 +2945,262 @@ class LiveDamageMonitor:
             self._netcheck_overlay = None
         self._netcheck_result = None
 
+    # ---- 封包自檢 (設定 → 診斷 → 封包自檢) ----
+    # 步驟與項目:(標題, 說明, ((item key, 顯示名), ...))。item key 對應 OpcodeSelfCheck.found
+    SELFCHECK_STEPS = (
+        ("進入單人團隊副本",
+         "按下「開始檢測」後，再進入可單人挑戰的團隊副本，例如小格。",
+         (("self", "角色資料"), ("appear", "玩家登場"))),
+        ("攻擊副本裡的怪物",
+         "用技能攻擊怪物約 10 秒。",
+         (("dmg", "傷害數值"), ("skill", "技能名稱"), ("target", "鎖定目標"),
+          ("hp", "怪物血量"), ("break", "破防槽"), ("mob", "怪物名稱"))),
+        ("讓增益效果出現並結束",
+         "使用會附加增益效果的技能或道具，並等效果時間結束。",
+         (("buff", "增益效果"),)),
+    )
+
+    def show_selfcheck(self):
+        if self._sc_overlay is not None:
+            return
+        overlay = ctk.CTkFrame(self.root, fg_color="#0a0a0a", corner_radius=0)
+        overlay.place(x=0, y=0, relwidth=1, relheight=1)
+        self._sc_overlay = overlay
+
+        header = ctk.CTkFrame(overlay, fg_color="transparent", height=44)
+        header.pack(fill="x", padx=12, pady=(12, 0))
+        ctk.CTkLabel(header, text="🧪 封包自檢", font=(FONT_UI, 16),
+                     text_color="#88ccff").pack(side="left", padx=6)
+        ctk.CTkButton(header, text="✕", width=32, height=32, corner_radius=16,
+                      fg_color="#3a3a3a", hover_color="#c94a4a",
+                      font=(FONT_LOG, 14),
+                      command=self.hide_selfcheck).pack(side="right", padx=6)
+
+        body = ctk.CTkScrollableFrame(overlay, fg_color="#1a1a1a", corner_radius=8)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+
+        ctk.CTkLabel(body,
+                     text="遊戲更新後如果抓不到傷害或角色，可以在這裡重新檢測。\n"
+                          "建議按下「開始檢測」後進入可單人挑戰的團隊副本，例如小格，\n"
+                          "結果會最準確。每完成一項就會打勾，偵測到的結果會自動套用並儲存。",
+                     font=(FONT_UI, 12), text_color="#cccccc",
+                     anchor="w", justify="left").pack(fill="x", padx=12, pady=(12, 8))
+
+        btn_row = ctk.CTkFrame(body, fg_color="transparent")
+        btn_row.pack(fill="x", padx=12, pady=(0, 6))
+        self._sc_btn_start = ctk.CTkButton(
+            btn_row, text="▶ 開始檢測", width=130, height=32, corner_radius=8,
+            fg_color="#2f8f4e", hover_color="#3aa65c", font=(FONT_UI, 12),
+            command=self._selfcheck_toggle)
+        self._sc_btn_start.pack(side="left", padx=(0, 8))
+        self._sc_btn_reset = ctk.CTkButton(
+            btn_row, text="↺ 還原預設值", width=130, height=32, corner_radius=8,
+            fg_color="#4a4a4a", hover_color="#6a6a6a", font=(FONT_UI, 12),
+            command=self._selfcheck_reset)
+        self._sc_btn_reset.pack(side="left", padx=(0, 8))
+
+        self._sc_status = ctk.CTkLabel(body, text="", font=(FONT_UI, 12),
+                                       text_color="#aaaaaa", anchor="w", justify="left")
+        self._sc_status.pack(fill="x", padx=12, pady=(4, 4))
+        self._sc_steps_frame = ctk.CTkFrame(body, fg_color="transparent")
+        self._sc_steps_frame.pack(fill="x", padx=12, pady=(4, 12))
+        self._sc_widgets = None
+        self._sc_results = {}
+        self._selfcheck_idle_status()
+
+    def hide_selfcheck(self):
+        self._selfcheck_stop()
+        if self._sc_overlay is not None:
+            self._sc_overlay.destroy()
+            self._sc_overlay = None
+        self._sc_widgets = None
+
+    def _selfcheck_idle_status(self):
+        if self.settings.get("opcodes"):
+            text = "目前使用的是上次檢測的結果。"
+        else:
+            text = "目前使用的是程式內建的設定。"
+        self._sc_status.configure(text=text, text_color="#aaaaaa")
+
+    def _selfcheck_toggle(self):
+        if self._selfcheck is None:
+            self._selfcheck_start()
+        else:
+            self._selfcheck_stop()
+            self._sc_status.configure(text="已停止檢測。", text_color="#aaaaaa")
+
+    def _selfcheck_start(self):
+        self._sc_results = {}
+        self._selfcheck_build_steps()
+        self._sc_btn_start.configure(text="■ 停止檢測", fg_color="#d63031",
+                                     hover_color="#b02a2c")
+        self._sc_btn_reset.configure(state="disabled")
+        if _BROTLI is None:
+            self._sc_status.configure(text="缺少必要元件，角色資料與怪物名稱無法檢測，其餘項目照常進行。",
+                                      text_color="#ffcc4d")
+        else:
+            self._sc_status.configure(text="檢測中，等待遊戲封包…", text_color="#ffcc66")
+        self.dev_log("[SelfCheck] 開始檢測,目前值:" + ", ".join(
+            f"{k}=0x{v:X}" for k, v in current_opcodes().items()))
+        self._ensure_sniffer()
+        # 最後才開閘:收包執行緒看到非 None 就開始餵
+        self._selfcheck = OpcodeSelfCheck(set(SKILL_NAMES), set(EFFECT_NAMES))
+
+    def _selfcheck_stop(self):
+        self._selfcheck = None
+        if self._sc_overlay is not None:
+            self._sc_btn_start.configure(text="▶ 開始檢測", fg_color="#2f8f4e",
+                                         hover_color="#3aa65c")
+            self._sc_btn_reset.configure(state="normal")
+
+    def _selfcheck_reset(self):
+        apply_opcodes(OPCODE_DEFAULTS)
+        self.settings["opcodes"] = {}
+        save_settings(self.settings)
+        self._sc_results = {}
+        if self._sc_widgets is not None:
+            self._selfcheck_render()
+        self._sc_status.configure(text="已還原為程式內建的設定。", text_color="#aaaaaa")
+        self.log("=== 封包自檢:已還原為程式內建的設定 ===")
+        self.dev_log("[SelfCheck] 還原內建值")
+
+    def _selfcheck_build_steps(self):
+        for w in self._sc_steps_frame.winfo_children():
+            w.destroy()
+        self._sc_widgets = []
+        for i, (title, desc, items) in enumerate(self.SELFCHECK_STEPS, 1):
+            card = ctk.CTkFrame(self._sc_steps_frame, fg_color="#222222",
+                                corner_radius=8, border_width=2, border_color="#333333")
+            card.pack(fill="x", pady=(0, 8))
+            top = ctk.CTkFrame(card, fg_color="transparent")
+            top.pack(fill="x", padx=12, pady=(10, 0))
+            lbl_title = ctk.CTkLabel(top, text=f"步驟 {i}　{title}", font=(FONT_UI, 13),
+                                     anchor="w")
+            lbl_title.pack(side="left")
+            lbl_state = ctk.CTkLabel(top, text="", font=(FONT_UI, 12), anchor="e")
+            lbl_state.pack(side="right")
+            ctk.CTkLabel(card, text=desc, font=(FONT_UI, 11), text_color="#999999",
+                         anchor="w", justify="left").pack(fill="x", padx=12, pady=(2, 4))
+            rows = []
+            for n_row, (key, name) in enumerate(items, 1):
+                row = ctk.CTkFrame(card, fg_color="transparent")
+                # 最後一列多留底部間距;不另外塞空白 frame —— 它會蓋住卡片的下框線
+                row.pack(fill="x", padx=24, pady=(1, 10 if n_row == len(items) else 1))
+                lbl_item = ctk.CTkLabel(row, text="", font=(FONT_UI, 12), anchor="w")
+                lbl_item.pack(side="left")
+                lbl_res = ctk.CTkLabel(row, text="", font=(FONT_UI, 11), anchor="e")
+                lbl_res.pack(side="right")
+                rows.append((key, name, lbl_item, lbl_res))
+            self._sc_widgets.append((card, lbl_title, lbl_state, rows))
+        self._selfcheck_render()
+
+    def _selfcheck_render(self):
+        """依 _sc_results 重畫每個步驟與項目的狀態。
+        目前步驟 = 第一個還有項目沒打勾的步驟;後面的步驟若已經全部打勾 (例如
+        Buff 在攻擊時就偵測到了) 照樣顯示完成。"""
+        if not self._sc_widgets:
+            return
+        running = self._selfcheck is not None
+        current = None
+        for idx, (card, lbl_title, lbl_state, rows) in enumerate(self._sc_widgets):
+            done = all(key in self._sc_results for key, _, _, _ in rows)
+            if done:
+                card.configure(border_color="#2f8f4e")
+                lbl_state.configure(text="✓ 完成", text_color="#4dd471")
+            elif current is None and running:
+                current = idx
+                card.configure(border_color="#3a8fd6")
+                lbl_state.configure(text="▶ 進行中", text_color="#66b3ff")
+            else:
+                card.configure(border_color="#333333")
+                lbl_state.configure(text="等待中" if running else "未完成",
+                                    text_color="#777777")
+            for key, name, lbl_item, lbl_res in rows:
+                res = self._sc_results.get(key)
+                if res is None:
+                    lbl_item.configure(text=f"○  {name}", text_color="#888888")
+                    lbl_res.configure(text="等待偵測" if running else "未偵測到",
+                                      text_color="#666666")
+                else:
+                    lbl_item.configure(text=f"✓  {name}", text_color="#4dd471")
+                    lbl_res.configure(text="已更新" if res else "無變動",
+                                      text_color="#ffcc66" if res else "#888888")
+
+    def _selfcheck_feed(self, sc, ip_layer, tcp_layer, raw_payload, conn_key):
+        """收包執行緒:餵樣本、定時重判;確認的項目立刻套用,再把結果交給介面。"""
+        try:
+            sc.feed(conn_key, tcp_layer.seq, tcp_payload_exact(ip_layer, tcp_layer, raw_payload))
+            if not sc.due(time.time()):
+                return
+            new = sc.evaluate()
+            count = sc.msg_count
+        except Exception as exc:
+            self._selfcheck = None
+            self._post_ui(lambda e=exc: self._selfcheck_failed(e))
+            return
+        changed = {}
+        for _, mapping in new:
+            for k, v in mapping.items():
+                if globals()[k] != v:
+                    changed[k] = v
+        if changed:
+            apply_opcodes(changed)
+            items = {item for item, _ in new}
+            # 身分訊息只在換地圖那一刻送,檢測時已經錯過了 —— 用收下的原始訊息補跑一次,
+            # 不必叫使用者再換一次圖。key 加前綴,不和真實連線的半則訊息狀態混在一起
+            if {"self", "appear"} & items and (
+                    "IDENT_SELF_TYPE" in changed or "IDENT_APPEAR_TYPE" in changed):
+                for key, raw in sc.replay_ident():
+                    self._scan_identity(raw, ("selfcheck",) + tuple(key))
+            if "mob" in items and "MOB_APPEAR_TYPE" in changed and MONSTER_NAMES:
+                for key, raw in sc.replay_mobs():
+                    self._mob_scan(raw, ("selfcheck",) + tuple(key))
+        self._post_ui(lambda: self._selfcheck_update(sc, new, changed, count))
+
+    def _selfcheck_failed(self, exc):
+        self.dev_log(f"[SelfCheck] ✗ 檢測中斷:{exc.__class__.__name__}: {exc}")
+        self._selfcheck_stop()
+        if self._sc_overlay is not None:
+            self._sc_status.configure(text="檢測發生錯誤，已停止，請再按一次「開始檢測」。",
+                                      text_color="#ff5555")
+
+    def _selfcheck_update(self, sc, new, changed, count):
+        """UI 執行緒:存檔、記下結果、重畫。
+        新值在收包執行緒已經套用了,所以存檔一定要做;sc 不是目前這一輪
+        (已停止或重開) 時只存檔,不動畫面。"""
+        if changed:
+            self.settings["opcodes"] = {k: v for k, v in current_opcodes().items()
+                                        if v != OPCODE_DEFAULTS[k]}
+            save_settings(self.settings)
+        if sc is not self._selfcheck:
+            return
+        names = {key: name for _, _, items in self.SELFCHECK_STEPS for key, name in items}
+        for item, mapping in new:
+            upd = any(k in changed for k in mapping)
+            self._sc_results[item] = upd
+            self.dev_log("[SelfCheck] ✓ {} {}".format(item, ", ".join(
+                f"{k}=0x{v:X}{' (更新)' if k in changed else ''}" for k, v in mapping.items())))
+            if upd and item in names:
+                self.log(f"=== 封包自檢:{names[item]} 已更新 ===")
+        if self._sc_overlay is None:
+            return
+        self._selfcheck_render()
+        total = len(names)
+        done = sum(1 for k in names if k in self._sc_results)
+        if done == total:
+            self._selfcheck_stop()
+            n_upd = sum(1 for k in names if self._sc_results.get(k))
+            text = (f"檢測完成，共更新 {n_upd} 項，設定已儲存。" if n_upd
+                    else "檢測完成，目前設定與遊戲相符，不需要更新。")
+            self._sc_status.configure(text=text, text_color="#4dd471")
+            self._selfcheck_render()
+        elif count == 0:
+            self._sc_status.configure(text="還沒有收到遊戲封包，請確認遊戲正在執行。",
+                                      text_color="#ffcc4d")
+        else:
+            self._sc_status.configure(text=f"檢測中，已完成 {done} / {total} 項。",
+                                      text_color="#ffcc66")
+
     def _append_netcheck(self, status, title, *details):
         """在檢測結果區加一段訊息 (執行在 main thread)。"""
         area = getattr(self, "_netcheck_result", None)
@@ -2741,6 +3522,10 @@ class LiveDamageMonitor:
         self._ensure_sniffer()
         self._ident_status_line()
         self.dev_log_startup_hints()
+        if self.settings["opcodes"]:
+            self.log("=== 已套用封包自檢的結果 ===")
+            self.dev_log("[SelfCheck] 套用 settings.ini [Opcode]:" + ", ".join(
+                f"{k}=0x{v:X}" for k, v in self.settings["opcodes"].items()))
 
         def on_progress(status, title, *details):
             # 僅把有意義的訊息推到主日誌 (略過每張介面的細節,避免刷屏)
@@ -3251,6 +4036,21 @@ class LiveDamageMonitor:
                       fg_color="#3a6a9a", hover_color="#4a7ab0",
                       font=(FONT_UI, 11),
                       command=self.show_network_check).pack(side="left", padx=(0, 8))
+
+        sc_row = ctk.CTkFrame(diag_section, fg_color="transparent")
+        sc_row.pack(fill="x", pady=4)
+        ctk.CTkLabel(sc_row, text="封包對應:", width=90,
+                     font=(FONT_UI, 12),
+                     anchor="w").pack(side="left", padx=(0, 8))
+        ctk.CTkButton(sc_row, text="🧪 封包自檢",
+                      width=120, corner_radius=6,
+                      fg_color="#3a6a9a", hover_color="#4a7ab0",
+                      font=(FONT_UI, 11),
+                      command=self.show_selfcheck).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(diag_section,
+                     text="※ 遊戲更新後抓不到傷害或角色時，可用封包自檢重新對應",
+                     font=(FONT_UI, 10),
+                     text_color="#888888", anchor="w").pack(fill="x", pady=(4, 0))
 
     def hide_settings(self):
         overlay = getattr(self, "_settings_overlay", None)
@@ -5890,6 +6690,12 @@ class LiveDamageMonitor:
                             (now, target_id, skill_id, dmg_val,
                              dmg_event_flags(tags, is_dot, is_sustain, is_chain)))
 
+                        # 計時等待中 → 第一筆傷害即倒數起點。用這筆的 now 當起點,
+                        # 不受 UI 佇列延遲影響;先清旗標,同一包後續傷害不會重複觸發
+                        if self._timer_waiting:
+                            self._timer_waiting = False
+                            self._post_ui(lambda t=now: self._timer_begin(t))
+
                         # 只有這筆會影響到「目前顯示中的目標」時才重畫
                         # (連攜沒動到任何統計桶,重畫出來會一模一樣)
                         if not chain_cut and self.selected_target in (TARGET_ALL, target_id):
@@ -6189,6 +6995,10 @@ class LiveDamageMonitor:
         # 訊息 body 跨封包接續,所以要依連線分流 — 混到別條連線的位元組會把串流解壓弄壞。
         ip_layer, tcp_layer = packet[IP], packet[TCP]
         conn_key = (ip_layer.src, tcp_layer.sport, ip_layer.dst, tcp_layer.dport)
+        # 封包自檢放最前面:這一包若讓某項確認並套用了新 opcode,下面的掃描馬上用新值
+        sc = self._selfcheck
+        if sc is not None:
+            self._selfcheck_feed(sc, ip_layer, tcp_layer, raw_payload, conn_key)
         self._scan_identity(raw_payload, conn_key)
         # 怪物登場包探針:目標按鈕的名字來源,發布版一樣要跑 (診斷 LOG 只有開發版看得到)。
         # 不受「開始/停止」影響 — 登場包只在進視野那一刻送,錯過就沒有名字了。
@@ -6302,8 +7112,9 @@ class LiveDamageMonitor:
         self._ident_status_line()
 
     def start_timer(self):
-        """讀取分/秒輸入 → 清資料 → 啟動監控 → 開始倒數。
+        """讀取分/秒輸入 → 清資料 → 啟動監控 → 等待第一筆傷害 → 開始倒數。
         0:00 或非數字輸入直接忽略;若已有計時進行中,舊計時會被取消再重啟。
+        倒數起點是收包執行緒記下的第一筆傷害時間 (見 parse_payload 的 _timer_waiting)。
         """
         try:
             m = int((self.timer_min_var.get() or "0").strip())
@@ -6322,8 +7133,24 @@ class LiveDamageMonitor:
         if not self.is_monitoring:
             self.start_monitoring()
 
-        self.timer_end_time = time.time() + total
+        self.timer_duration = total
+        self.timer_end_time = None
+        self._timer_armed_at = time.time()
         self._set_timer_button_running()
+        self.lbl_timer_remaining.configure(text=f"等待傷害 {m:02d}:{s:02d}",
+                                            text_color="#ffcc66")
+        self.log(f"=== 計時就緒:{m:02d}:{s:02d},收到第一筆傷害後開始倒數 ===")
+        # 最後才開閘:此時資料已清、監控已開,收包執行緒看到 True 就能直接起算
+        self._timer_waiting = True
+
+    def _timer_begin(self, t0):
+        """(UI 執行緒) 收到第一筆傷害後開始倒數,t0 是該筆傷害的 time.time()。"""
+        # 已取消,或是取消後又重按、上一輪殘留的回呼 → 不理
+        if (self.timer_duration is None or self.timer_end_time is not None
+                or self._timer_armed_at is None or t0 < self._timer_armed_at):
+            return
+        self.timer_end_time = t0 + self.timer_duration
+        m, s = divmod(self.timer_duration, 60)
         self.log(f"=== 計時開始:{m:02d}:{s:02d} ===")
         self._tick_timer()
 
@@ -6334,6 +7161,7 @@ class LiveDamageMonitor:
         remaining = self.timer_end_time - time.time()
         if remaining <= 0:
             # 先清狀態,再呼叫 stop_monitoring,避免 stop_monitoring 誤判為手動取消
+            self.timer_duration = None
             self.timer_end_time = None
             self.timer_after_id = None
             self.lbl_timer_remaining.configure(text="已結束", text_color="#ff9944")
@@ -6356,6 +7184,9 @@ class LiveDamageMonitor:
             except Exception:
                 pass
             self.timer_after_id = None
+        self._timer_waiting = False
+        self._timer_armed_at = None
+        self.timer_duration = None
         self.timer_end_time = None
         self.lbl_timer_remaining.configure(text="")
         self._set_timer_button_idle()
@@ -6375,7 +7206,7 @@ class LiveDamageMonitor:
 
     def _stop_timer_button(self):
         """使用者按下「計時停止」:取消計時並停止監控 (與計時歸零的行為一致)。"""
-        was_running = self.timer_end_time is not None
+        was_running = self.timer_duration is not None
         self._cancel_timer()
         if self.is_monitoring:
             self.stop_monitoring()
@@ -6389,9 +7220,9 @@ class LiveDamageMonitor:
         self.btn_stop.configure(state="disabled",
                                 fg_color=self._btn_stop_default_fg,
                                 hover_color=self._btn_stop_default_hover)
-        # 若在計時中被手動停止,一併取消計時 (計時自然結束時 timer_end_time 已被清 None,
-        # 這個分支不會被誤觸)
-        if self.timer_end_time is not None:
+        # 若在計時中 (含等待首筆傷害) 被手動停止,一併取消計時
+        # (計時自然結束時 timer_duration 已被清 None,這個分支不會被誤觸)
+        if self.timer_duration is not None:
             self._cancel_timer()
             self.log("=== 計時已隨監控停止取消 ===")
         # 停止 → 面板定格成此刻的快照。逐筆 dict(v) 是必要的:快取在背景還會繼續
